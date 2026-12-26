@@ -1,0 +1,139 @@
+namespace bigjson
+
+const HINTS: str = "↑↓ move  ←→ fold  c/e fold/open siblings  / search  n/N next/prev  y copy path  q quit"
+const LEAD: u64 = 12
+
+priv fn cut_back(src: [u8], at: u64) -> u64 {
+    let p = at
+    while p > 0 && p < src.len() && (src[p] & 0xC0) == 0x80 { p -= 1 }
+    p
+}
+
+priv fn clean(raw: [u8]) -> str { terminal.sanitize(std.text.from_utf8_lossy(raw)) }
+
+priv fn glimpse(src: [u8], from: u64, to: u64, width: u64) -> str {
+    let end = std.num.min(to, from + width * 4)
+    clean(src[from..if end < to { std.num.max(cut_back(src, end), from) } else { to }])
+}
+
+priv fn one_line(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gap = false
+    let raw: [u8] = text
+    for c in raw {
+        let blank = c <= ' '
+        if !blank || !gap { out.push_byte(if blank { ' ' } else { c }) }
+        gap = blank
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn mark_hits(mut v: tui.View<Msg>, text: str, needle: str, style: tui.Style) {
+    let from: u64 = 0
+    while !needle.is_empty() && from < text.len() {
+        let at = std.bytes.find(text, from, text.len(), needle)
+        if at == text.len() { break }
+        v.span(text[from..at], style)
+        v.span(text[at..at + needle.len()], tui.Style { reverse: true, ..style })
+        from = at + needle.len()
+    }
+    v.span(text[from..], style)
+}
+
+priv fn App.draw_row(a: App, src: [u8], path: Vec<Step>, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let width = v.width().to_u64()
+    let s = last_step(path)
+    let on = s.at == last_step(a.cur).at
+    let at = value_at(src, s)
+    let ground = if on { th.selected } else { tui.Color {} }
+    let plain = tui.Style { background: ground }
+    let faint = tui.Style { foreground: th.faint.foreground, background: ground }
+    let box = opens(src[at])
+    let folded = box && a.tree.folds.folded(at, s.open)
+    v.rich(tui.TextOptions { width: .Fill, background: ground }) { mut v =>
+        for _ in 0..std.num.min(path.len() - 1, width / 4) { v.span("  ", plain) }
+        v.span(if !box || a.tree.ix.first(src, at) is .None { "  " } else if folded { "▸ " } else { "▾ " }, faint)
+        if s.open != NO_PARENT {
+            if src[s.open] == '[' {
+                v.span("[${s.index}]", faint)
+            } else {
+                let name = tui.Style { foreground: th.link.foreground, background: ground }
+                let end = key_end(src, s.at)
+                let quote: u64 = if end - s.at > 2 { 1 } else { 0 }
+                mark_hits(mut v, glimpse(src, s.at + quote, end - quote, width), a.needle, name)
+            }
+            v.span(": ", faint)
+        }
+        if box {
+            v.span(a.size_text(src, at), faint)
+            if folded {
+                let end = a.tree.ix.end_of(src, at) ?? a.tree.ix.pos
+                v.span("  ${one_line(glimpse(src, at, end, width))}", plain)
+            }
+            return
+        }
+        let end = a.tree.ix.end_of(src, at) ?? at
+        let from = at
+        if on && a.hit is .Some(hit) && hit < end && hit > at + width / 2 {
+            from = cut_back(src, hit - LEAD)
+            v.span("…", faint)
+        }
+        let ink = match src[at] {
+            '"' => th.ok.foreground
+            't' | 'f' | 'n' => th.accent.foreground
+            _ => th.warn.foreground
+        }
+        mark_hits(mut v, glimpse(src, from, end, width), a.needle, tui.Style { foreground: ink, background: ground })
+    }
+}
+
+priv fn App.size_text(a: App, src: [u8], open: u64) -> str {
+    let n = a.tree.ix.count_of(src, open)
+    let noun = if src[open] == '{' { "key" } else { "item" }
+    let more = if a.tree.ix.find(open) is .Some(i) { a.tree.ix.bigs[i].end is .None } else { false }
+    if n == 0 && !more { return if src[open] == '{' { "{}" } else { "[]" } }
+    "${n}${if more { "+" } else { "" }} ${noun}${if n == 1 { "" } else { "s" }}"
+}
+
+priv fn percent(part: u64, whole: u64) -> u64 { part * 100 / whole }
+
+priv fn App.draw_bars(a: App, src: [u8], mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+        let path = path_text(src, a.cur)
+        v.text_untrusted(if path.is_empty() { "(whole document)" } else { path }, bold: true, width: .Fill, cut: .Left)
+        let ix = a.tree.ix
+        let state = if ix.done { "" } else { "indexing ${percent(ix.pos, src.len())}%  " }
+        v.text("${state}${percent(last_step(a.cur).at, src.len())}%")
+    }
+    if a.prompt is .Some(input) {
+        v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+            v.span("/")
+            v.span(clean(input.text()))
+            v.span(" ", reverse: true)
+        }
+    } else if !a.note.is_empty() {
+        v.text_untrusted(a.note, width: .Fill)
+    } else if a.tree.ix.error is .Some(error) {
+        v.text("Broken JSON, ${error}", width: .Fill, foreground: th.danger.foreground)
+    } else {
+        v.text(HINTS, width: .Fill, dim: true)
+    }
+}
+
+pub fn App.draw(mut a: App, src: [u8], mut v: tui.View<Msg>) {
+    let height = v.height().to_u64()
+    a.rows = if height > 2 { height - 2 } else { std.num.max(height, 1) }
+    a.settle(src)
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            let row = a.top.clone()
+            for _ in 0..a.rows {
+                a.draw_row(src, row, mut v)
+                if !a.tree.next(src, mut row) { break }
+            }
+        }
+        if height > 2 { a.draw_bars(src, mut v) }
+    }
+}

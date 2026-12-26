@@ -1,0 +1,233 @@
+namespace bigjson
+
+pub const SLICE: u64 = 16777216
+
+@derive(Copy)
+pub enum Msg { Work }
+
+@derive(Copy)
+pub struct Scan { pub forward: bool, pub at: u64, pub start: u64, pub wrapped: bool }
+
+pub struct App {
+    pub tree: Tree
+    pub top: Vec<Step>
+    pub cur: Vec<Step>
+    pub rows: u64 = 1
+    pub follow: bool = false
+    pub prompt: Option<tui.TextInputState> = .None
+    pub needle: str = ""
+    pub scan: Option<Scan> = .None
+    pub hit: Option<u64> = .None
+    pub note: str = ""
+    pub copy: Option<str> = .None
+    pub posted: bool = false
+}
+
+pub fn App.new(src: [u8]) -> App {
+    let ix = Index.new(WINDOW)
+    while ix.root is .None && !ix.done { ix.advance(src, SLICE / 16) }
+    let tree = Tree { ix, folds: Folds.new() }
+    let root = tree.root()
+    App { tree, top: root.clone(), cur: root }
+}
+
+pub fn App.busy(a: App) -> bool { !a.tree.ix.done || a.scan.is_some() }
+
+pub fn App.reads_from(a: App) -> u64 {
+    let .Some(s) = a.scan else { return a.tree.ix.pos }
+    if !a.tree.ix.done { return a.tree.ix.pos }
+    if s.forward { s.at } else { s.at - std.num.min(s.at, 3 * SLICE) }
+}
+
+pub fn App.work(mut a: App, src: [u8]) {
+    if !a.tree.ix.done { a.tree.ix.advance(src, SLICE) }
+    a.search_step(src)
+}
+
+pub fn App.settle(mut a: App, src: [u8]) {
+    if a.follow {
+        a.cur = a.tree.root()
+        a.tree.sink(src, mut a.cur)
+        a.follow = !a.tree.ix.done
+    }
+    a.tree.clip(src, mut a.cur)
+    a.tree.clip(src, mut a.top)
+    if last_step(a.cur).at < last_step(a.top).at { a.top = a.cur.clone() }
+    let row = a.top.clone()
+    let seen: u64 = 1
+    while last_step(row).at != last_step(a.cur).at {
+        if seen == a.rows || !a.tree.next(src, mut row) {
+            a.top = a.cur.clone()
+            a.back(src, a.rows - 1)
+            return
+        }
+        seen += 1
+    }
+}
+
+priv fn App.back(mut a: App, src: [u8], rows: u64) {
+    for _ in 0..rows {
+        if !a.tree.prev(src, mut a.top) { return }
+    }
+}
+
+priv fn App.page(mut a: App, src: [u8], down: bool) {
+    for _ in 0..a.rows {
+        if down { let _ = a.tree.next(src, mut a.cur) } else { let _ = a.tree.prev(src, mut a.cur) }
+    }
+    if !down { a.back(src, a.rows); return }
+    let first = a.top.clone()
+    for _ in 0..a.rows { let _ = a.tree.next(src, mut first) }
+    a.top = a.tree.root()
+    a.tree.sink(src, mut a.top)
+    a.back(src, a.rows - 1)
+    if last_step(first).at < last_step(a.top).at { a.top = first }
+}
+
+priv fn App.fold(mut a: App, src: [u8], folded: bool) -> bool {
+    let s = last_step(a.cur)
+    let v = value_at(src, s)
+    if !opens(src[v]) || a.tree.folds.folded(v, s.open) == folded { return false }
+    a.tree.folds.set(v, s.open, folded)
+    true
+}
+
+priv fn App.row_end(a: App, src: [u8]) -> u64 {
+    let v = value_at(src, last_step(a.cur))
+    let end = if opens(src[v]) { v + 1 } else { a.tree.ix.end_of(src, v) ?? v + 1 }
+    if a.hit is .Some(hit) { std.num.max(end, hit + 1) } else { end }
+}
+
+pub fn App.search(mut a: App, src: [u8], forward: bool) {
+    if a.needle.is_empty() { return }
+    let at = if forward { a.row_end(src) } else { last_step(a.cur).at }
+    a.scan = .Some(Scan { forward, at, start: at, wrapped: false })
+    a.note = "Searching for ${a.needle}"
+}
+
+priv fn App.search_step(mut a: App, src: [u8]) {
+    let .Some(s) = a.scan else { return }
+    a.scan = .None
+    let ready = a.tree.ix.pos
+    let tail = a.needle.len() - 1
+    let edge = if s.wrapped { s.start } else if s.forward { ready } else { 0 }
+    let found: Option<u64> = .None
+    if s.forward {
+        let to = std.num.min(edge, s.at + SLICE)
+        let end = std.num.min(ready, to + tail)
+        let at = std.bytes.find(src, s.at, end, a.needle)
+        if at < end { found = .Some(at) }
+        s.at = to
+    } else {
+        let from = std.num.max(edge, s.at - std.num.min(s.at, SLICE))
+        if std.bytes.rfind(src[from..std.num.min(ready, s.at + tail)], a.needle) is .Some(at) { found = .Some(from + at) }
+        s.at = from
+    }
+    if found is .Some(at) {
+        a.cur = a.tree.locate(src, at)
+        a.tree.reveal(src, a.cur)
+        a.hit = found
+        a.note = ""
+        return
+    }
+    if s.at == edge {
+        if s.wrapped {
+            a.note = "Not found: ${a.needle}"
+            return
+        }
+        if a.tree.ix.done {
+            s.wrapped = true
+            s.at = if s.forward { 0 } else { ready }
+        }
+    }
+    a.scan = .Some(s)
+}
+
+priv fn App.on_prompt(mut a: App, src: [u8], ev: terminal.Event, paste: [u8]) {
+    let .Some(input) = std.mem.take(mut a.prompt) else { return }
+    if ev is .Paste(span) {
+        let _ = input.paste(std.text.from_utf8_lossy(paste[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+    }
+    if ev is .Key { code, mods, kind, .. } {
+        match input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => {
+                a.needle = input.text().clone()
+                a.search(src, true)
+                return
+            }
+            .Cancel => return
+            _ => {}
+        }
+    }
+    a.prompt = .Some(move input)
+}
+
+const ALIASES: [(u32, u32); 9] = [
+    (terminal.KEY_DOWN, 'j'),
+    (terminal.KEY_UP, 'k'),
+    (terminal.KEY_LEFT, 'h'),
+    (terminal.KEY_RIGHT, 'l'),
+    (terminal.KEY_PAGE_DOWN, 'f'),
+    (terminal.KEY_PAGE_UP, 'b'),
+    (terminal.KEY_HOME, 'g'),
+    (terminal.KEY_END, 'G'),
+    (terminal.KEY_ENTER, ' '),
+]
+
+priv fn command(code: u32, mods: u8, us_key: Option<u32>) -> u32 {
+    for (key, letter) in ALIASES {
+        if code == key { return letter }
+    }
+    if code < 128 { return code }
+    let key = us_key ?? code
+    if (mods & terminal.MOD_SHIFT) != 0 && key >= 'a' && key <= 'z' { key - 32 } else { key }
+}
+
+pub fn App.on_event(mut a: App, src: [u8], ev: terminal.Event, paste: [u8]) -> tui.Action {
+    if a.prompt.is_some() {
+        if ev is .Key { code, mods, .. } && code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return .None }
+        a.on_prompt(src, ev, paste)
+        return .Redraw
+    }
+    let .Key { code, mods, kind, us_key, .. } = ev else { return .None }
+    let held = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    if kind == terminal.KEY_RELEASE || held != 0 { return .None }
+    a.follow = false
+    a.scan = .None
+    a.note = ""
+    match command(code, mods, us_key) {
+        'q' => return .Quit
+        '/' => a.prompt = .Some(tui.TextInputState.single_line())
+        'n' => a.search(src, true)
+        'N' => a.search(src, false)
+        'y' => a.copy_path(src)
+        c => {
+            a.hit = .None
+            a.walk(src, c)
+        }
+    }
+    .Redraw
+}
+
+priv fn App.copy_path(mut a: App, src: [u8]) {
+    let path = path_text(src, a.cur)
+    if path.is_empty() { a.note = "This is the whole document, its path is empty" } else { a.copy = .Some(path) }
+}
+
+priv fn App.walk(mut a: App, src: [u8], c: u32) {
+    let s = last_step(a.cur)
+    match c {
+        'j' => { let _ = a.tree.next(src, mut a.cur) }
+        'k' => { let _ = a.tree.prev(src, mut a.cur) }
+        'f' => a.page(src, true)
+        'b' => a.page(src, false)
+        'g' => a.cur = a.tree.root()
+        'G' => a.follow = true
+        'l' => { if !a.fold(src, false) && a.tree.shown(src, s).is_some() { let _ = a.tree.next(src, mut a.cur) } }
+        'h' => { if !a.fold(src, true) && a.cur.len() > 1 { a.cur.truncate(a.cur.len() - 1) } }
+        ' ' => { if !a.fold(src, true) { let _ = a.fold(src, false) } }
+        'c' => a.tree.folds.set_all(s.open, true)
+        'e' => a.tree.folds.set_all(s.open, false)
+        _ => {}
+    }
+}

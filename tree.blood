@@ -1,0 +1,178 @@
+namespace bigjson
+
+pub struct Folds { pub flips: Map<u64, Flip>, pub shut: Set<u64> }
+
+@derive(Copy)
+pub struct Flip { pub parent: u64, pub folded: bool }
+
+pub fn Folds.new() -> Folds { Folds { flips: Map.new(), shut: Set.new() } }
+
+pub fn Folds.folded(f: Folds, open: u64, parent: u64) -> bool {
+    if f.flips.get_view(open) is .Some(flip) { flip.folded } else { f.shut.contains(parent) }
+}
+
+pub fn Folds.set(mut f: Folds, open: u64, parent: u64, folded: bool) {
+    f.flips.insert(open, Flip { parent, folded })
+}
+
+pub fn Folds.set_all(mut f: Folds, parent: u64, folded: bool) {
+    let kept: Map<u64, Flip> = Map.new()
+    f.flips.for_each { open, flip => if flip.parent != parent { kept.insert(open, flip) } }
+    f.flips = kept
+    if folded { let _ = f.shut.insert(parent) } else { let _ = f.shut.remove(parent) }
+}
+
+pub fn value_at(src: [u8], s: Step) -> u64 {
+    if s.open == NO_PARENT || src[s.open] == '[' { return s.at }
+    std.json.skip_ws(src, std.json.skip_ws(src, key_end(src, s.at)) + 1)
+}
+
+priv fn key_end(src: [u8], at: u64) -> u64 {
+    if std.json.scan_string_span(src, at, .Replace) is .Some(key) { key.end } else { at + 1 }
+}
+
+pub fn Index.end_of(ix: Index, src: [u8], at: u64) -> Option<u64> {
+    if opens(src[at]) && ix.find(at) is .Some(i) { return ix.bigs[i].end }
+    let end = at
+    if (try std.json.skip_value_at(src, mut end, 1)).is_ok() { .Some(end) } else { .None }
+}
+
+pub fn Index.first(ix: Index, src: [u8], open: u64) -> Option<Step> {
+    let at = std.json.skip_ws(src, open + 1)
+    if at >= ix.pos || src[at] == ']' || src[at] == '}' { return .None }
+    .Some(Step { open, index: 0, at })
+}
+
+pub fn Index.after(ix: Index, src: [u8], s: Step) -> Option<Step> {
+    let .Some(end) = ix.end_of(src, value_at(src, s)) else { return .None }
+    let comma = std.json.skip_ws(src, end)
+    if byte_at(src, comma) != ',' { return .None }
+    let at = std.json.skip_ws(src, comma + 1)
+    if at >= ix.pos { return .None }
+    .Some(Step { open: s.open, index: s.index + 1, at })
+}
+
+pub fn Index.child_at(ix: Index, src: [u8], open: u64, off: u64) -> Option<Step> {
+    let .Some(s) = ix.first(src, open) else { return .None }
+    if ix.find(open) is .Some(i) {
+        let n = std.slice.partition_point(ix.bigs[i].marks) { m => m.at <= off }
+        if n > 0 { s = ix.bigs[i].marks[n - 1] }
+    }
+    while ix.after(src, s) is .Some(n) {
+        if n.at > off { break }
+        s = n
+    }
+    .Some(s)
+}
+
+pub fn Index.count_of(ix: Index, src: [u8], open: u64) -> u64 {
+    if ix.find(open) is .Some(i) { return ix.bigs[i].count }
+    if ix.child_at(src, open, std.u64.MAX) is .Some(s) { s.index + 1 } else { 0 }
+}
+
+pub struct Tree { pub ix: Index, pub folds: Folds }
+
+pub fn Tree.shown(t: Tree, src: [u8], s: Step) -> Option<u64> {
+    let v = value_at(src, s)
+    if opens(src[v]) && !t.folds.folded(v, s.open) { .Some(v) } else { .None }
+}
+
+pub fn Tree.root(t: Tree) -> Vec<Step> {
+    [Step { open: NO_PARENT, index: 0, at: t.ix.root ?? 0 }]
+}
+
+pub fn last_step(path: Vec<Step>) -> Step { path[path.len() - 1] }
+
+pub fn Tree.next(t: Tree, src: [u8], mut path: Vec<Step>) -> bool {
+    if t.shown(src, last_step(path)) is .Some(open) {
+        if t.ix.first(src, open) is .Some(s) {
+            path.push(s)
+            return true
+        }
+    }
+    let depth = path.len()
+    while depth > 1 {
+        if t.ix.after(src, path[depth - 1]) is .Some(s) {
+            path.truncate(depth - 1)
+            path.push(s)
+            return true
+        }
+        depth -= 1
+    }
+    false
+}
+
+pub fn Tree.prev(t: Tree, src: [u8], mut path: Vec<Step>) -> bool {
+    if path.len() == 1 { return false }
+    let s = last_step(path)
+    path.truncate(path.len() - 1)
+    if s.index > 0 && t.ix.child_at(src, s.open, s.at - 1) is .Some(before) {
+        path.push(before)
+        t.sink(src, mut path)
+    }
+    true
+}
+
+pub fn Tree.sink(t: Tree, src: [u8], mut path: Vec<Step>) {
+    while t.shown(src, last_step(path)) is .Some(open) {
+        let .Some(s) = t.ix.child_at(src, open, std.u64.MAX) else { return }
+        path.push(s)
+    }
+}
+
+pub fn Tree.clip(t: Tree, src: [u8], mut path: Vec<Step>) {
+    for i in 0..path.len() {
+        if t.shown(src, path[i]) is .None {
+            path.truncate(i + 1)
+            return
+        }
+    }
+}
+
+pub fn Tree.locate(t: Tree, src: [u8], off: u64) -> Vec<Step> {
+    let path = t.root()
+    loop {
+        let v = value_at(src, last_step(path))
+        if !opens(src[v]) || off <= v { break path }
+        if t.ix.end_of(src, v) is .Some(end) && off >= end { break path }
+        let .Some(s) = t.ix.child_at(src, v, off) else { break path }
+        if off < s.at { break path }
+        path.push(s)
+    }
+}
+
+pub fn Tree.reveal(mut t: Tree, src: [u8], path: Vec<Step>) {
+    for i in 0..path.len() - 1 {
+        let v = value_at(src, path[i])
+        if t.folds.folded(v, path[i].open) { t.folds.set(v, path[i].open, false) }
+    }
+}
+
+priv fn plain_key(key: [u8]) -> bool {
+    if key.is_empty() || std.text.is_ascii_digit(key[0]) { return false }
+    for c in key {
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '$' { return false }
+    }
+    true
+}
+
+pub fn path_text(src: [u8], path: Vec<Step>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 1..path.len() {
+        let s = path[i]
+        if src[s.open] == '[' {
+            out.push_str("[${s.index}]")
+            continue
+        }
+        let key = src[s.at..key_end(src, s.at)]
+        if plain_key(key[1..key.len() - 1]) {
+            if out.len() > 0 { out.push_byte('.') }
+            out.push_bytes(key[1..key.len() - 1])
+        } else {
+            out.push_byte('[')
+            out.push_bytes(key)
+            out.push_byte(']')
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,107 @@
+namespace bigjson
+
+const WILL_NEED: i32 = 3
+const USAGE: str = "usage: bigjson FILE.json"
+
+priv fn copy_text(text: str, mux: terminal.Mux) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let done = try {
+        if std.os.target() is .MacOs {
+            let command = std.sys.command("env")
+            std.sys.arg(mut command, "LC_ALL=en_US.UTF-8")
+            std.sys.arg(mut command, "pbcopy")
+            let child = std.sys.spawn_stdin(command)?
+            let sent = try child.write_all(text)
+            let exit = std.sys.PipeChild.close_exit(move child)?
+            sent.is_ok() && exit == .Code(0)
+        } else {
+            std.sys.Stdio.write_out(terminal.clip_seq_for(text, mux))?
+            true
+        }
+    }
+    done.unwrap_or(false)
+}
+
+extern service Pager { fn madvise(range: [u8], advice: i32) -> i32 = "madvise"; }
+
+priv fn read_ahead(src: [u8], at: u64) needs { Pager } {
+    let from = std.num.min((at / SLICE + 1) * SLICE, src.len())
+    let _ = Pager.madvise(src[from..std.num.min(from + SLICE, src.len())], WILL_NEED)
+}
+
+priv fn why(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file"
+        .Denied => "permission denied"
+        .IsDir => "this is a folder"
+        .Invalid => "not a regular file"
+        .Other(code) => "system error ${code}"
+        _ => "cannot be read"
+    }
+}
+
+priv fn view(name: str, src: [u8]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, Pager } {
+    if std.json.skip_ws(src, 0) == src.len() {
+        std.sys.Stdio.eprintln("bigjson: ${name}: the file is empty")
+        return 1
+    }
+    let app = App.new(src)
+    if app.tree.ix.root is .None {
+        std.sys.Stdio.eprintln("bigjson: ${name}: broken JSON, ${app.tree.ix.error ?? ""}")
+        return 1
+    }
+    let caps = terminal.caps_from_env()
+    let mux = caps.mux
+    let config = tui.RunConfig { title: "bigjson", mouse: false }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(1)
+    defer std.sync.Channel.release(inbox)
+    let waker = wake.waker()
+    let status = tui.run(
+        mut rt, mut app, config, wake, inbox,
+        { mut a, mut v =>
+            a.draw(src, mut v)
+            if a.busy() && !a.posted {
+                a.posted = inbox.try_send(.Work).is_ok()
+                let _ = waker.wake()
+            }
+        },
+        { mut a, move _ =>
+            a.posted = false
+            read_ahead(src, a.reads_from())
+            a.work(src)
+            .Redraw
+        },
+        { mut a, ev, paste =>
+            let action = a.on_event(src, ev, paste)
+            if std.mem.take(mut a.copy) is .Some(path) {
+                a.note = if copy_text(path, mux) { "Copied ${path}" } else { "The clipboard is not available. Path: ${path}" }
+            }
+            action
+        },
+    )
+    if status == 0 { return 0 }
+    std.sys.Stdio.eprintln("bigjson: the terminal is not available")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, Pager } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+            defer { let _ = try map.close() }
+            view(args[0], map.view_of())
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bigjson: ${args[0]}: ${why(kind)}")
+                1
+            }
+        }
+    }
+}

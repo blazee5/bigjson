@@ -1,0 +1,61 @@
+namespace bigjson
+
+priv fn scan(src: [u8], window: u64, budget: u64) -> Index {
+    let ix = Index.new(window)
+    while !ix.done { ix.advance(src, budget) }
+    ix
+}
+
+priv fn error_of(src: str) -> str { scan(src, WINDOW, WINDOW).error ?? "" }
+
+test "valid documents finish without an error" {
+    for src in ["1", " null ", "\"x\"", "[]", "{}", "[1, [2, {\"a\": []}], \"]\"]\n", "{\"a\\\"b\": {\"\": -1.5e3}}"] {
+        for window in [1u64, 8, WINDOW] {
+            let ix = scan(src, window, 1)
+            assert ix.error is .None
+            assert ix.pos == src.len()
+        }
+    }
+}
+
+test "errors say what was expected and where" {
+    assert error_of("") == "line 1, column 1: the file ends too early, expected a JSON value"
+    assert error_of("[1, 2") == "line 1, column 6: the file ends too early, expected ',' or ']'"
+    assert error_of("[1 2]") == "line 1, column 4: expected ',' or ']'"
+    assert error_of("[1}") == "line 1, column 3: expected ',' or ']'"
+    assert error_of("[1, ]") == "line 1, column 5: expected a JSON value"
+    assert error_of("{\"a\": 1,\n b: 2}") == "line 2, column 2: expected a quoted key"
+    assert error_of("{\"a\" 1}") == "line 1, column 6: expected ':'"
+    assert error_of("{\"a\": 1}\n{\"a\": 2}") == "line 2, column 1: expected end of file, JSON Lines is not supported"
+    for bad in ["[\"abc", "[\"\\q\"]", "[\"a\nb\"]"] { assert error_of(bad) == "line 1, column 2: expected a valid string" }
+    for bad in ["[01]", "[tru]", "[1.]", "[+1]"] { assert error_of(bad) == "line 1, column 2: expected a JSON value" }
+}
+
+test "rows before the error stay reachable" {
+    let src = "{\"a\": [1, 2, {\"b\": 3, \"c\": oops}]}"
+    let ix = scan(src, WINDOW, WINDOW)
+    assert ix.error is .Some(_)
+    assert paths(src, move ix) == ["", "a", "a[0]", "a[1]", "a[2]", "a[2].b"]
+}
+
+test "nesting deeper than the limit is an error, not a crash" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..MAX_DEPTH + 200 { deep.push_byte('[') }
+    let ix = scan(deep, WINDOW, WINDOW)
+    assert (ix.error ?? "").contains("nested levels")
+    let fine = std.bytes.Bytes.new()
+    for _ in 0..500 { fine.push_byte('[') }
+    for _ in 0..500 { fine.push_byte(']') }
+    assert scan(fine, WINDOW, WINDOW).error is .None
+}
+
+test "a budget stops the scan early and later calls finish it" {
+    let src = "[10, 20, 30, 40, 50]"
+    let ix = Index.new(4)
+    ix.advance(src, 6)
+    assert !ix.done
+    assert ix.bigs[0].count < 5
+    while !ix.done { ix.advance(src, 1) }
+    assert ix.bigs[0].count == 5
+    assert ix.bigs[0].end == .Some(src.len())
+}

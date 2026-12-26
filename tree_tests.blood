@@ -1,0 +1,140 @@
+namespace bigjson
+
+priv fn paths(src: [u8], move ix: Index) -> Vec<str> {
+    let t = Tree { ix: move ix, folds: Folds.new() }
+    let path = t.root()
+    let out: Vec<str> = [path_text(src, path)]
+    while t.next(src, mut path) { out.push(path_text(src, path)) }
+    out
+}
+
+priv fn tree(src: [u8], window: u64) -> Tree {
+    Tree { ix: scan(src, window, 64), folds: Folds.new() }
+}
+
+priv fn reference(c: std.json.Cursor, at: str, mut out: Vec<str>) fails { std.json.Bad } {
+    out.push(at.clone())
+    let kids = c
+    match c.kind()? {
+        .Array => {
+            let i: u64 = 0
+            while kids.next_elem()? is .Some(e) {
+                reference(e, "${at}[${i}]", mut out)?
+                i += 1
+            }
+        }
+        .Object => {
+            while kids.next_field()? is .Some(f) {
+                reference(f.value, if at == "" { f.key_str()? } else { "${at}.${f.key_str()?}" }, mut out)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn roll(mut seed: u64, sides: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed % sides
+}
+
+priv fn random_value(mut seed: u64, depth: u64, mut out: std.bytes.Bytes) {
+    let kind = roll(mut seed, if depth == 0 { 3 } else { 6 })
+    if kind == 0 { out.push_u64(roll(mut seed, 1000)); return }
+    if kind == 1 { out.push_str("\"]}, \\\" {[ я\""); return }
+    if kind == 2 { out.push_str("null"); return }
+    let object = kind % 2 == 1
+    let gap = ["", " ", "\n   "][roll(mut seed, 3)]
+    out.push_byte(if object { '{' } else { '[' })
+    for i in 0..roll(mut seed, 7) {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(gap)
+        if object { out.push_str("\"k${i}\"${gap}:${gap}") }
+        random_value(mut seed, depth - 1, mut out)
+        out.push_str(gap)
+    }
+    out.push_byte(if object { '}' } else { ']' })
+}
+
+test "random documents: every window agrees with std.json, forwards, backwards and by offset" {
+    let seed: u64 = 7
+    for round in 0..60 {
+        let doc = std.bytes.Bytes.new()
+        random_value(mut seed, 5, mut doc)
+        let want: Vec<str> = []
+        reference(std.json.Cursor.new(doc), "", mut want)?
+        for window in [1u64, 20, 150, WINDOW] {
+            let t = tree(doc, window)
+            assert t.ix.error is .None
+            let path = t.root()
+            let seen: Vec<Vec<Step>> = [path.clone()]
+            while t.next(doc, mut path) { seen.push(path.clone()) }
+            assert seen.len() == want.len()
+            for i in 0..seen.len() {
+                assert path_text(doc, seen[i]) == want[i]
+                assert t.locate(doc, last_step(seen[i]).at) == seen[i]
+            }
+            let last = t.root()
+            t.sink(doc, mut last)
+            for i in 0..seen.len() {
+                assert last == seen[seen.len() - 1 - i]
+                assert t.prev(doc, mut last) == (i + 1 < seen.len())
+            }
+        }
+    }
+}
+
+test "folding hides children, and siblings fold together" {
+    let src = "{\"a\": [1, 2], \"b\": {\"c\": 3}, \"d\": 4}"
+    let t = tree(src, WINDOW)
+    let path = t.root()
+    assert t.next(src, mut path)
+    t.folds.set(value_at(src, last_step(path)), last_step(path).open, true)
+    assert t.next(src, mut path)
+    assert path_text(src, path) == "b"
+    assert t.prev(src, mut path)
+    assert path_text(src, path) == "a"
+    t.folds.set_all(last_step(path).open, true)
+    assert t.next(src, mut path) && t.next(src, mut path)
+    assert path_text(src, path) == "d"
+    t.folds.set_all(last_step(path).open, false)
+    assert t.prev(src, mut path)
+    assert path_text(src, path) == "b.c"
+}
+
+test "a found offset opens the folded parents" {
+    let src = "{\"a\": {\"b\": [0, \"needle\"]}}"
+    let t = tree(src, WINDOW)
+    t.folds.set(0, NO_PARENT, true)
+    t.folds.set(6, 0, true)
+    let path = t.locate(src, std.bytes.find(src, 0, src.len(), "needle"))
+    assert path_text(src, path) == "a.b[1]"
+    t.reveal(src, path)
+    let walk = t.root()
+    while t.next(src, mut walk) {}
+    assert walk == path
+}
+
+test "paths quote keys that are not plain names" {
+    let src = "{\"a b\": {\"имя\": [{\"$$x_1\": 1, \"1a\": 2, \"\": 3, \"q\\\"\": 4}]}}"
+    assert paths(src, scan(src, WINDOW, WINDOW)) == [
+        "",
+        "[\"a b\"]",
+        "[\"a b\"][\"имя\"]",
+        "[\"a b\"][\"имя\"][0]",
+        "[\"a b\"][\"имя\"][0].$$x_1",
+        "[\"a b\"][\"имя\"][0][\"1a\"]",
+        "[\"a b\"][\"имя\"][0][\"\"]",
+        "[\"a b\"][\"имя\"][0][\"q\\\"\"]",
+    ]
+}
+
+test "children are counted whether or not the container is indexed" {
+    let src = "[[1, 2, 3], [], {\"a\": 1}]"
+    for window in [1u64, WINDOW] {
+        let t = tree(src, window)
+        assert t.ix.count_of(src, 0) == 3
+        assert t.ix.count_of(src, 1) == 3
+        assert t.ix.count_of(src, 12) == 0
+        assert t.ix.count_of(src, 16) == 1
+    }
+}

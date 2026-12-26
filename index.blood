@@ -1,0 +1,127 @@
+namespace bigjson
+
+pub const WINDOW: u64 = 65536
+pub const MAX_DEPTH: u64 = 10000
+const NO_PARENT: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show)
+pub struct Step { pub open: u64, pub index: u64, pub at: u64 }
+
+pub struct Big {
+    pub open: u64
+    pub end: Option<u64>
+    pub count: u64
+    pub marks: Vec<Step>
+}
+
+pub struct Index {
+    pub window: u64
+    pub bigs: Vec<Big>
+    pub stack: Vec<u64>
+    pub root: Option<u64>
+    pub pos: u64
+    pub done: bool
+    pub error: Option<str>
+}
+
+pub fn Index.new(window: u64) -> Index {
+    Index { window, bigs: [], stack: [], root: .None, pos: 0, done: false, error: .None }
+}
+
+priv fn byte_at(src: [u8], at: u64) -> u8 {
+    if at < src.len() { src[at] } else { 0 }
+}
+
+priv fn opens(c: u8) -> bool { c == '{' || c == '[' }
+
+priv fn wrong(src: [u8], at: u64, expected: str) -> std.json.Bad {
+    let p = at
+    std.json.Bad { at, expected: expected.clone(), found: std.json.lex(src, mut p) }
+}
+
+priv fn explain(src: [u8], e: std.json.Bad) -> str {
+    let spot = e.location(src)
+    let ending = if e.at >= src.len() { "the file ends too early, " } else { "" }
+    "line ${spot.line}, column ${spot.column}: ${ending}expected ${e.expected}"
+}
+
+pub fn Index.advance(mut ix: Index, src: [u8], budget: u64) {
+    let stop = ix.pos + std.num.min(budget, src.len() - ix.pos)
+    ix.walk(src, stop) catch {
+        e => {
+            ix.error = .Some(explain(src, e))
+            ix.done = true
+        }
+    }
+}
+
+priv fn Index.walk(mut ix: Index, src: [u8], stop: u64) fails { std.json.Bad } {
+    while !ix.done && (ix.pos < stop || stop == src.len()) {
+        let at = std.json.skip_ws(src, ix.pos)
+        if ix.stack.is_empty() {
+            if ix.root is .None {
+                ix.enter(src, at)?
+                ix.root = .Some(at)
+            } else if at < src.len() {
+                fail wrong(src, at, "end of file, JSON Lines is not supported")
+            } else {
+                ix.pos = at
+                ix.done = true
+            }
+            continue
+        }
+        let top = ix.stack[ix.stack.len() - 1]
+        let open = ix.bigs[top].open
+        let object = src[open] == '{'
+        let c = byte_at(src, at)
+        if (object && c == '}') || (!object && c == ']') {
+            ix.bigs[top].end = .Some(at + 1)
+            ix.stack.truncate(ix.stack.len() - 1)
+            ix.pos = at + 1
+            continue
+        }
+        if ix.bigs[top].count > 0 {
+            if c != ',' { fail wrong(src, at, if object { "',' or '}'" } else { "',' or ']'" }) }
+            at = std.json.skip_ws(src, at + 1)
+        }
+        let value = at
+        if object {
+            let .Some(key) = std.json.scan_string_span(src, at, .Replace) else { fail wrong(src, at, "a quoted key") }
+            let colon = std.json.skip_ws(src, key.end)
+            if byte_at(src, colon) != ':' { fail wrong(src, colon, "':'") }
+            value = std.json.skip_ws(src, colon + 1)
+        }
+        ix.enter(src, value)?
+        ix.bigs[top].add(at, ix.window)
+    }
+}
+
+priv fn Index.enter(mut ix: Index, src: [u8], at: u64) fails { std.json.Bad } {
+    let end = at
+    if byte_at(src, at) == '"' {
+        let .Some(text) = std.json.scan_string_span(src, at, .Replace) else { fail wrong(src, at, "a valid string") }
+        end = text.end
+    } else if opens(byte_at(src, at)) {
+        let near = std.num.min(src.len(), at + ix.window)
+        if (try std.json.skip_value_at(src[0..near], mut end, 1)).is_err() {
+            if ix.stack.len() == MAX_DEPTH { fail wrong(src, at, "at most ${MAX_DEPTH} nested levels") }
+            ix.stack.push(ix.bigs.len())
+            ix.bigs.push(Big { open: at, end: .None, count: 0, marks: [] })
+            end = at + 1
+        }
+    } else {
+        std.json.skip_value_at(src, mut end, 1)?
+    }
+    ix.pos = end
+}
+
+priv fn Big.add(mut b: Big, at: u64, window: u64) {
+    let seen = if b.marks.is_empty() { b.open } else { b.marks[b.marks.len() - 1].at }
+    if at - seen >= window { b.marks.push(Step { open: b.open, index: b.count, at }) }
+    b.count += 1
+}
+
+pub fn Index.find(ix: Index, open: u64) -> Option<u64> {
+    let i = std.slice.partition_point(ix.bigs) { b => b.open < open }
+    if i < ix.bigs.len() && ix.bigs[i].open == open { .Some(i) } else { .None }
+}

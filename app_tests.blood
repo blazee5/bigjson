@@ -1,0 +1,187 @@
+namespace bigjson
+
+const DOC: str = """
+    {
+      "meta": {"version": 2, "имя": "Привет"},
+      "rows": [
+        {"id": 0, "name": "zero"},
+        {"id": 1, "name": "one"},
+        {"id": 2, "name": "two"}
+      ],
+      "total": 3
+    }
+    """
+
+priv fn key(code: u32) -> terminal.Event { .Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+priv fn show(mut screen: tui.TestApp<Msg>, mut a: App, src: [u8]) {
+    let _ = screen.draw { mut v => a.draw(src, mut v) }
+    while a.busy() {
+        a.work(src)
+        let _ = screen.draw { mut v => a.draw(src, mut v) }
+    }
+}
+
+priv fn press(mut screen: tui.TestApp<Msg>, mut a: App, src: [u8], keys: [u32]) {
+    for code in keys {
+        assert a.on_event(src, key(code), []) is .Redraw
+        show(mut screen, mut a, src)
+    }
+}
+
+priv fn start(src: [u8], cols: u16, rows: u16) -> (tui.TestApp<Msg>, App) {
+    let screen = tui.TestApp.new<Msg>(cols, rows)
+    let a = App.new(src)
+    show(mut screen, mut a, src)
+    (screen, a)
+}
+
+priv fn at(a: App, src: [u8]) -> str { path_text(src, a.cur) }
+
+test "the first screen shows the tree, the path and the keys" {
+    let (screen, _) = start(DOC, 90, 24)
+    assert screen.row(0).contains("▾ 3 keys")
+    assert screen.row(1).contains("  ▾ meta: 2 keys")
+    assert screen.row(3).contains("имя: \"Привет\"")
+    assert screen.row(4).contains("▾ rows: 3 items")
+    assert screen.row(5).contains("▾ [0]: 2 keys")
+    assert screen.row(22).contains("(whole document)")
+    assert screen.row(23).contains("/ search")
+}
+
+test "arrows move, fold and unfold" {
+    let (screen, a) = start(DOC, 90, 24)
+    press(mut screen, mut a, DOC, ['j', 'j', 'h'])
+    assert at(a, DOC) == "meta"
+    press(mut screen, mut a, DOC, ['h'])
+    assert screen.row(1).contains("▸ meta: 2 keys  {\"version\": 2")
+    assert screen.row(2).contains("rows")
+    press(mut screen, mut a, DOC, ['l', 'l'])
+    assert at(a, DOC) == "meta.version"
+    press(mut screen, mut a, DOC, [terminal.KEY_UP, terminal.KEY_ENTER, terminal.KEY_DOWN])
+    assert at(a, DOC) == "rows"
+}
+
+test "siblings fold and open together" {
+    let (screen, a) = start(DOC, 90, 24)
+    press(mut screen, mut a, DOC, ['j', 'j', 'j', 'j', 'j', 'c'])
+    assert at(a, DOC) == "rows[0]"
+    assert screen.row(5).contains("▸ [0]: 2 keys  {\"id\": 0, \"name\": \"zero\"}")
+    assert screen.row(7).contains("▸ [2]")
+    assert screen.row(8).contains("total: 3")
+    press(mut screen, mut a, DOC, ['e'])
+    assert screen.row(8).contains("▾ [1]")
+}
+
+test "folding siblings above the cursor does not leave hidden rows on screen" {
+    let (screen, a) = start(DOC, 90, 6)
+    press(mut screen, mut a, DOC, ['G', 'k', 'k', 'k', 'k', 'h'])
+    assert at(a, DOC) == "rows[1]"
+    press(mut screen, mut a, DOC, ['j', 'k', 'k', 'j'])
+    assert screen.row(0).contains("name: \"zero\"")
+    press(mut screen, mut a, DOC, ['c'])
+    assert at(a, DOC) == "rows[1]"
+    assert screen.row(0).contains("▸ [0]")
+    assert screen.row(1).contains("▸ [1]")
+}
+
+test "an empty key is visible" {
+    let (screen, _) = start("{\"\": 1}", 40, 5)
+    assert screen.row(1).contains("\"\": 1")
+}
+
+test "the end, the start and pages keep the cursor on screen" {
+    let (screen, a) = start(DOC, 90, 7)
+    press(mut screen, mut a, DOC, ['G'])
+    assert at(a, DOC) == "total"
+    assert screen.row(4).contains("total: 3")
+    press(mut screen, mut a, DOC, ['b'])
+    assert at(a, DOC) == "rows[1].id"
+    press(mut screen, mut a, DOC, ['f', 'f'])
+    assert at(a, DOC) == "total"
+    assert screen.row(4).contains("total: 3")
+    press(mut screen, mut a, DOC, ['g'])
+    assert screen.row(0).contains("3 keys")
+}
+
+test "search walks the matches both ways, wraps and opens folded parents" {
+    let (screen, a) = start(DOC, 90, 24)
+    press(mut screen, mut a, DOC, ['h', '/', 'n', 'a', 'm', 'e'])
+    assert screen.row(23).contains("/name")
+    press(mut screen, mut a, DOC, [terminal.KEY_ENTER])
+    assert at(a, DOC) == "rows[0].name"
+    press(mut screen, mut a, DOC, ['n'])
+    assert at(a, DOC) == "rows[1].name"
+    press(mut screen, mut a, DOC, ['n', 'n'])
+    assert at(a, DOC) == "rows[0].name"
+    press(mut screen, mut a, DOC, ['N'])
+    assert at(a, DOC) == "rows[2].name"
+    press(mut screen, mut a, DOC, ['/', 'z', 'z', terminal.KEY_ENTER])
+    assert at(a, DOC) == "rows[2].name"
+    assert screen.row(23).contains("Not found: zz")
+}
+
+test "search finds the only match again and leaves on escape" {
+    let (screen, a) = start(DOC, 90, 24)
+    press(mut screen, mut a, DOC, ['/', 'и', 'м', 'я', terminal.KEY_ENTER, 'n'])
+    assert screen.contains("[\"имя\"]")
+    assert !screen.contains("Not found")
+    press(mut screen, mut a, DOC, ['/', 'q', terminal.KEY_ESCAPE])
+    assert a.prompt is .None
+    assert a.needle == "имя"
+}
+
+test "y copies the path and q quits" {
+    let (screen, a) = start(DOC, 90, 24)
+    press(mut screen, mut a, DOC, ['y'])
+    assert a.copy is .None
+    press(mut screen, mut a, DOC, ['G', 'k', 'y'])
+    assert a.copy == .Some("rows[2].name")
+    assert a.on_event(DOC, key('q'), []) is .Quit
+}
+
+test "letters work on another keyboard layout when the terminal reports the key" {
+    let (_, a) = start(DOC, 90, 24)
+    let down: terminal.Event = .Key { code: 1086, mods: 0, kind: terminal.KEY_PRESS, key: 1086, us_key: .Some('j') }
+    let _ = a.on_event(DOC, down, [])
+    assert at(a, DOC) == "meta"
+}
+
+test "broken JSON is shown up to the error, and the error stays on screen" {
+    let src = "{\"a\": [1, 2, {\"b\": 3, \"c\": oops}]}"
+    let (screen, a) = start(src, 90, 12)
+    assert screen.row(11).contains("Broken JSON, line 1, column 28: expected a JSON value")
+    press(mut screen, mut a, src, ['G'])
+    assert at(a, src) == "a[2].b"
+}
+
+test "a match deep inside a long string is brought into view" {
+    let long = std.bytes.Bytes.new()
+    long.push_str("[\"")
+    for _ in 0..50000 { long.push_str("я") }
+    long.push_str("needle\"]")
+    let (screen, a) = start(long, 40, 8)
+    assert !screen.contains("needle")
+    press(mut screen, mut a, long, ['/', 'n', 'e', 'e', 'd', 'l', 'e', terminal.KEY_ENTER])
+    assert screen.contains("needle")
+}
+
+test "every small window draws every row without a crash" {
+    let odd = "{\"a\": [[[[[[[[1]]]]]]]], \"имя\": \"длинная строка 👋👋👋\", \"\": {}, \"b\": []}"
+    for src in [DOC, odd, "7", "[]"] {
+        for cols: u16 in 1..14 {
+            for rows: u16 in 1..5 {
+                let (screen, a) = start(src, cols, rows)
+                press(mut screen, mut a, src, ['j', 'c', 'G', 'k', 'f', 'b', 'e', '/', 'a', terminal.KEY_ENTER, 'n', 'N', 'h', 'g', 'y'])
+            }
+        }
+    }
+}
+
+test "terminal control characters in the data never reach the terminal" {
+    let src: Vec<u8> = b"{\"k\xc2\x9b31m\": \"a\xe2\x80\xaeb\xc2\x9b2J\"}"
+    let (screen, _) = start(src, 60, 6)
+    let text = screen.text()
+    assert !text.contains("\u{9b}") && !text.contains("\u{202e}")
+    assert !screen.ansi_str().contains("\u{9b}")
+}
