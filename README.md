@@ -92,3 +92,7 @@ The tree on screen is always the part that has been checked. That is why a broke
 ```sh
 blood test
 ```
+
+## License
+
+[MIT](LICENSE)
